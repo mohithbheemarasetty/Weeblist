@@ -1,0 +1,11 @@
+# Secrets — never commit these
+.env
+
+# Local database
+weeblist.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
