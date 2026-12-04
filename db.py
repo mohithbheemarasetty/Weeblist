@@ -29,7 +29,9 @@ async def init():
                 note       TEXT,
                 created_at TEXT    NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT,
-                category   TEXT    NOT NULL DEFAULT 'manga'
+                category   TEXT    NOT NULL DEFAULT 'manga',
+                status     TEXT    NOT NULL DEFAULT 'running',
+                genres     TEXT
             )
             """
         )
@@ -50,6 +52,14 @@ async def init():
             await conn.execute(
                 "ALTER TABLE entries ADD COLUMN category TEXT NOT NULL DEFAULT 'manga'"
             )
+        # status: completed / running / hiatus / dropped. Old rows get 'running'.
+        if "status" not in cols:
+            await conn.execute(
+                "ALTER TABLE entries ADD COLUMN status TEXT NOT NULL DEFAULT 'running'"
+            )
+        # genres: comma-separated tag list (presets + custom), NULL = none yet.
+        if "genres" not in cols:
+            await conn.execute("ALTER TABLE entries ADD COLUMN genres TEXT")
         await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS votes (
@@ -64,6 +74,14 @@ async def init():
         await conn.commit()
 
 
+def _split_genres(raw):
+    return [g for g in (raw or "").split(",") if g]
+
+
+def _join_genres(genres):
+    return ",".join(genres) if genres else None
+
+
 def _row_to_dict(row):
     return {
         "id": row["id"],
@@ -75,6 +93,8 @@ def _row_to_dict(row):
         "down": row["down"] if "down" in row.keys() else 0,
         "owner_name": row["owner_name"] if "owner_name" in row.keys() else None,
         "category": row["category"] if "category" in row.keys() else "manga",
+        "status": row["status"] if "status" in row.keys() else "running",
+        "genres": _split_genres(row["genres"] if "genres" in row.keys() else None),
         "created_at": row["created_at"] if "created_at" in row.keys() else None,
         # fall back to created_at for rows predating updated_at
         "updated_at": (row["updated_at"] if "updated_at" in row.keys() else None)
@@ -161,6 +181,26 @@ async def update_entry(entry_id, owner_name, title, rating, note):
             "UPDATE entries SET owner_name = ?, title = ?, rating = ?, note = ?, "
             "updated_at = datetime('now') WHERE id = ?",
             (owner_name, title, rating, note, entry_id),
+        )
+        await conn.commit()
+
+
+async def set_status(entry_id, status):
+    """Update an entry's reading/airing status tag."""
+    async with aiosqlite.connect(DB_PATH) as conn:
+        await conn.execute(
+            "UPDATE entries SET status = ?, updated_at = datetime('now') WHERE id = ?",
+            (status, entry_id),
+        )
+        await conn.commit()
+
+
+async def set_genres(entry_id, genres):
+    """Replace an entry's genre tags with the given list."""
+    async with aiosqlite.connect(DB_PATH) as conn:
+        await conn.execute(
+            "UPDATE entries SET genres = ?, updated_at = datetime('now') WHERE id = ?",
+            (_join_genres(genres), entry_id),
         )
         await conn.commit()
 

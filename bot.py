@@ -1,8 +1,9 @@
 """Manga / anime / manhwa / manhua list-tracker Discord bot.
 
 Slash commands:
-  /add     – add a title to YOUR list with a /10 rating and an optional note
-  /edit    – change the rating or note on one of your entries
+  /add     – add a title to YOUR list with a /10 rating, an optional note,
+             then pick a status + genre tags (with custom genres)
+  /edit    – change the rating, note, or tags on one of your entries
   /remove  – delete one of your entries
   /list    – browse a user's list, or the whole server's list if no user given
   /help    – quick reference
@@ -75,13 +76,46 @@ def fmt_rating(r):
     return str(int(r)) if r.is_integer() else f"{r:.1f}"
 
 
-def entry_card_embed(*, title, rating, note, user_id, up=0, down=0):
+# --- tags: status + genres -------------------------------------------------
+
+STATUS_LABELS = {
+    "running": "📖 Running",
+    "completed": "✅ Completed",
+    "hiatus": "⏸️ Hiatus",
+    "dropped": "🚮 Dropped",
+    "cancelled": "❌ Cancelled",
+}
+STATUS_EMOJI = {
+    "running": "📖", "completed": "✅", "hiatus": "⏸️", "dropped": "🚮", "cancelled": "❌",
+}
+
+# Mainstream genre presets shown in the tag picker. Users can also add their
+# own via the "custom genre" button. Keep this list at 20 or fewer so there is
+# room for custom tags in the same 25-option dropdown.
+PRESET_GENRES = [
+    "Action", "Adventure", "Comedy", "Drama", "Fantasy", "Horror",
+    "Isekai", "Martial Arts", "Murim", "Mystery", "Psychological",
+    "Regression", "Romance", "Sci-Fi", "Slice of Life", "Sports",
+    "Supernatural", "System / Dungeon", "Thriller", "Tragedy",
+]
+MAX_GENRE_OPTIONS = 25  # hard Discord limit per dropdown
+
+
+def fmt_genres(genres):
+    return " · ".join(genres)
+
+
+def entry_card_embed(*, title, rating, note, user_id, up=0, down=0,
+                     status="running", genres=None):
     """The full 'card' for one entry — reused by the entry detail view and by
     the public add/edit announcement so they always look identical."""
     embed = discord.Embed(title=title, color=ACCENT)
     embed.add_field(name="Owner", value=f"<@{user_id}>", inline=True)
     embed.add_field(name="Rating", value=f"⭐ {fmt_rating(rating)} / 10", inline=True)
     embed.add_field(name="Votes", value=f"⬆️ {up}   ⬇️ {down}   ·   net {up - down:+d}", inline=True)
+    embed.add_field(name="Status", value=STATUS_LABELS.get(status, status), inline=True)
+    if genres:
+        embed.add_field(name="🏷️ Genres", value=fmt_genres(genres)[:1024], inline=True)
     if note:
         embed.add_field(name="💬 Note", value=note, inline=False)
     return embed
@@ -134,6 +168,7 @@ class VoteButton(
         embed = entry_card_embed(
             title=entry["title"], rating=entry["rating"], note=entry["note"],
             user_id=entry["user_id"], up=up, down=down,
+            status=entry["status"], genres=entry["genres"],
         )
         # edit_message leaves the "**Name** added an entry:" content untouched
         await interaction.response.edit_message(
@@ -221,13 +256,21 @@ class ListView(discord.ui.View):
         for offset, e in enumerate(page_entries):
             n = start + offset + 1
             owner = f"  ·  by <@{e['user_id']}>" if self.show_owner else ""
+            status = STATUS_EMOJI.get(e["status"], "")
             lines.append(
-                f"**{n}. {e['title']}** — ⭐ {fmt_rating(e['rating'])}/10"
+                f"**{n}. {e['title']}** {status} — ⭐ {fmt_rating(e['rating'])}/10"
                 f"  ·  ⬆️ {e['up']} ⬇️ {e['down']}{owner}"
             )
+            extras = []
+            if e["genres"]:
+                shown = e["genres"][:4]
+                more = "…" if len(e["genres"]) > 4 else ""
+                extras.append(f"🏷️ {', '.join(shown)}{more}")
             snippet = _note_snippet(e["note"])
             if snippet:
-                lines.append(f"┕ *{snippet}*")
+                extras.append(f"*{snippet}*")
+            if extras:
+                lines.append("┕ " + "  ·  ".join(extras))
         embed = discord.Embed(
             title=f"📚 {self.label}",
             description="\n".join(lines) if lines else "Nothing here yet.",
@@ -366,6 +409,7 @@ class EntryDetailView(discord.ui.View):
         return entry_card_embed(
             title=e["title"], rating=e["rating"], note=e["note"],
             user_id=e["user_id"], up=up, down=down,
+            status=e["status"], genres=e["genres"],
         )
 
     def _build_buttons(self, up, down):
@@ -613,17 +657,183 @@ class EntryModal(discord.ui.Modal):
 
         # Public announcement everyone in the channel can see: who + full card,
         # with ⬆️/⬇️ buttons anyone (except the owner) can vote on any time.
+        entry = await db.get_entry(entry_id, interaction.guild_id)
         embed = entry_card_embed(
             title=title, rating=rating, note=note,
             user_id=interaction.user.id, up=up, down=down,
+            status=entry["status"], genres=entry["genres"],
         )
         await interaction.response.send_message(
             content=f"**{owner_name}** {verb}:",
             embed=embed,
             view=vote_buttons(entry_id, up, down),
         )
+        announcement = await interaction.original_response()
         if self.parent is not None:
             await self.parent.refresh()
+        # Private follow-up: pick status + genres. Every change live-updates
+        # the announcement card above.
+        await TagPickerView(entry, announcement, parent=self.parent).start(interaction)
+
+
+class TagPickerView(discord.ui.View):
+    """Ephemeral follow-up shown right after /add or /edit: pick a status and
+    any number of genres (presets + your own custom tags). Every change saves
+    immediately and live-updates the public announcement card."""
+
+    def __init__(self, entry, announcement, parent=None):
+        super().__init__(timeout=300)
+        self.entry = entry
+        self.announcement = announcement  # the public card to keep in sync
+        self.parent = parent              # a ListView to refresh, if any
+        self.message = None
+        self._sync()
+
+    def _genre_options(self):
+        """Presets plus this entry's custom tags, capped at Discord's 25."""
+        customs = [g for g in self.entry["genres"] if g not in PRESET_GENRES]
+        return (PRESET_GENRES + customs)[:MAX_GENRE_OPTIONS]
+
+    def _sync(self):
+        self.clear_items()
+
+        status_select = discord.ui.Select(placeholder="Status…", min_values=1, max_values=1)
+        for key, label in STATUS_LABELS.items():
+            status_select.add_option(
+                label=label, value=key, default=(key == self.entry["status"])
+            )
+        status_select.callback = self._on_status
+        self.add_item(status_select)
+
+        options = self._genre_options()
+        genre_select = discord.ui.Select(
+            placeholder="Genres (pick any that fit)…",
+            min_values=0,
+            max_values=len(options),
+        )
+        for g in options:
+            genre_select.add_option(label=g[:100], default=(g in self.entry["genres"]))
+        genre_select.callback = self._on_genres
+        self.add_item(genre_select)
+
+        custom_btn = discord.ui.Button(
+            emoji="➕", label="Custom genre", style=discord.ButtonStyle.secondary
+        )
+        done_btn = discord.ui.Button(emoji="✔️", label="Done", style=discord.ButtonStyle.success)
+        custom_btn.callback = self._on_custom
+        done_btn.callback = self._on_done
+        self.add_item(custom_btn)
+        self.add_item(done_btn)
+
+    def _summary_embed(self):
+        e = self.entry
+        return discord.Embed(
+            title=f"🏷️ Tags for “{e['title']}”",
+            description=(
+                f"**Status:** {STATUS_LABELS.get(e['status'], e['status'])}\n"
+                f"**Genres:** {fmt_genres(e['genres']) if e['genres'] else '*none yet*'}\n\n"
+                "Changes save instantly — hit **Done** when you're happy."
+            ),
+            color=ACCENT,
+        )
+
+    async def start(self, interaction):
+        self.message = await interaction.followup.send(
+            embed=self._summary_embed(), view=self, ephemeral=True, wait=True
+        )
+
+    async def _after_change(self, interaction):
+        """Save already happened — re-render the picker, the public card, and
+        any open list."""
+        self._sync()
+        await interaction.response.edit_message(embed=self._summary_embed(), view=self)
+        await self._sync_announcement()
+        if self.parent is not None:
+            await self.parent.refresh()
+
+    async def _sync_announcement(self):
+        if self.announcement is None:
+            return
+        try:
+            e = self.entry
+            up, down = await db.vote_counts(e["id"])
+            embed = entry_card_embed(
+                title=e["title"], rating=e["rating"], note=e["note"],
+                user_id=e["user_id"], up=up, down=down,
+                status=e["status"], genres=e["genres"],
+            )
+            await self.announcement.edit(embed=embed)
+        except discord.HTTPException:
+            pass
+
+    async def _on_status(self, interaction):
+        self.entry["status"] = interaction.data["values"][0]
+        await db.set_status(self.entry["id"], self.entry["status"])
+        await self._after_change(interaction)
+
+    async def _on_genres(self, interaction):
+        picked = set(interaction.data["values"])
+        # keep the dropdown's display order in the stored list
+        self.entry["genres"] = [g for g in self._genre_options() if g in picked]
+        await db.set_genres(self.entry["id"], self.entry["genres"])
+        await self._after_change(interaction)
+
+    async def _on_custom(self, interaction):
+        await interaction.response.send_modal(CustomGenreModal(self))
+
+    async def _on_done(self, interaction):
+        self.clear_items()
+        await interaction.response.edit_message(embed=self._summary_embed(), view=self)
+        self.stop()
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
+class CustomGenreModal(discord.ui.Modal, title="Add custom genre(s)"):
+    genres_input = discord.ui.TextInput(
+        label="Genre tag(s), comma separated",
+        placeholder="e.g. Cultivation, Villainess, Cooking",
+        max_length=100,
+        required=True,
+    )
+
+    def __init__(self, picker):
+        super().__init__()
+        self.picker = picker
+
+    async def on_submit(self, interaction):
+        entry = self.picker.entry
+        have = {g.lower() for g in entry["genres"]}
+        preset_by_lower = {g.lower(): g for g in PRESET_GENRES}
+        added, full = [], False
+        for raw in self.genres_input.value.split(","):
+            tag = " ".join(raw.split())[:50]
+            if not tag or tag.lower() in have:
+                continue
+            # typing a preset's name just selects the preset (same casing)
+            tag = preset_by_lower.get(tag.lower(), tag)
+            if tag not in PRESET_GENRES and len(self.picker._genre_options()) >= MAX_GENRE_OPTIONS:
+                full = True
+                break
+            entry["genres"].append(tag)
+            have.add(tag.lower())
+            added.append(tag)
+        if not added:
+            msg = (
+                "The genre dropdown is full — remove a tag first."
+                if full else "Nothing new to add — those tags are already on this entry."
+            )
+            await interaction.response.send_message(msg, ephemeral=True)
+            return
+        await db.set_genres(entry["id"], entry["genres"])
+        await self.picker._after_change(interaction)
 
 
 @bot.tree.command(name="add", description="Add a title to your list (opens a form)")
@@ -770,8 +980,12 @@ async def help_cmd(interaction: discord.Interaction):
         title="📚 weeblist — commands",
         color=ACCENT,
         description=(
-            "**/add** — opens a form to add a title (name, ⭐ rating /10, optional note)\n"
-            "**/edit** `title` — opens the form pre-filled to change one of yours\n"
+            "**/add** — opens a form to add a title (name, ⭐ rating /10, optional note), "
+            "then a tag picker for **status** (📖 running / ✅ completed / ⏸️ hiatus / "
+            "🚮 dropped / ❌ cancelled) and **genres** — pick as many as you like, or add "
+            "your own with ➕ **Custom genre**\n"
+            "**/edit** `title` — opens the form pre-filled to change one of yours "
+            "(tags included)\n"
             "**/remove** `title` — delete one of your entries\n"
             "**/list** *(user)* — browse someone's list; leave **user** empty for "
             "the consolidated server list\n"

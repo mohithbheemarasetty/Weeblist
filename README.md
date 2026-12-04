@@ -9,8 +9,8 @@ picks. `/list` shows one person's list; `/list` with no user shows the
 
 | Command | What it does |
 |---|---|
-| `/add` | Opens a **popup form** — type the title, your /10 rating, and an optional note |
-| `/edit title` | Opens the same form **pre-filled** so you can change an entry |
+| `/add` | Opens a **popup form** — type the title, your /10 rating, and an optional note — then a **tag picker** for status + genres |
+| `/edit title` | Opens the same form **pre-filled** so you can change an entry (tags included) |
 | `/remove title` | Delete one of your entries |
 | `/list [user]` | Browse a user's list — or the whole server's list if no user is given |
 | `/vote entry` | Type any title, pick it from the suggestions, and ⬆️/⬇️ vote — the quickest way to vote when the list is long |
@@ -26,6 +26,20 @@ with each entry's owner, ⭐ rating, and ⬆️/⬇️ tally. Inside a list:
 - pick an entry from the top **dropdown** to open it:
   - someone else's → **⬆️ / ⬇️ vote** (same arrow again removes your vote; you can't vote on your own)
   - your own → **✏️ Edit / 🗑️ Delete**
+
+### Status & genre tags
+
+After the add/edit form, a private **tag picker** appears:
+
+- **Status** — one of 📖 Running, ✅ Completed, ⏸️ Hiatus, 🚮 Dropped, ❌ Cancelled
+  (new entries default to Running)
+- **Genres** — pick any number from mainstream presets (Action, Comedy, Isekai,
+  Murim, Sci-Fi, Slice of Life, …), and **➕ Custom genre** lets you type your
+  own tags (comma-separated for several at once)
+
+Every change saves instantly and updates the public entry card live; hit
+**Done** when you're happy. The status emoji and genres also show up on each
+entry's line in `/list`.
 
 A title is unique **per person, per list**: you can't add the same title twice in
 the same list, but two different people can each have their own entry for it, and
